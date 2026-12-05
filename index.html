@@ -634,120 +634,134 @@ function generateScheduleGuaranteedFair(roster, gamesCount) {
 
   const n = roster.length;
   const totalSlots = gamesCount * 6;
+  const MAX_SIT_STREAK = 2; // nobody sits out more than 2 rounds in a row
 
-  // Base target + remainder distribution
-    const target = {};
-
-  if (totalSlots % n === 0) {
-    const exact = totalSlots / n;
-    roster.forEach(p => target[p] = exact);
-  } else {
-    const base = Math.floor(totalSlots / n);
-    const extra = totalSlots % n;
-
-    const shuffledRoster = shuffle(roster);
-    shuffledRoster.forEach((p, i) => {
-      target[p] = base + (i < extra ? 1 : 0);
-    });
-  }
-
-  // Remaining quota
-  const remaining = { ...target };
-
-  // Track teammate pair counts (to reduce repeats)
-  const pairCount = new Map(); // key "A|B" sorted
   const pairKey = (a, b) => [a, b].sort().join("|");
-  const addPairs = (team) => {
-    for (let i = 0; i < team.length; i++) {
-      for (let j = i + 1; j < team.length; j++) {
-        const k = pairKey(team[i], team[j]);
-        pairCount.set(k, (pairCount.get(k) || 0) + 1);
-      }
+
+  // Weighted pick of one player from a pool (higher weight = more likely)
+  const pickWeighted = (pool, weightOf) => {
+    const total = pool.reduce((s, p) => s + weightOf(p), 0);
+    let r = Math.random() * total;
+    for (const p of pool) {
+      r -= weightOf(p);
+      if (r <= 0) return p;
     }
-  };
-  const teamPenalty = (team) => {
-    // sum of existing teammate pair counts (lower is better)
-    let s = 0;
-    for (let i = 0; i < team.length; i++) {
-      for (let j = i + 1; j < team.length; j++) {
-        s += (pairCount.get(pairKey(team[i], team[j])) || 0);
-      }
-    }
-    return s;
+    return pool[pool.length - 1];
   };
 
-  const games = [];
-
-  // Try to build each game with backtracking-lite retries
-  for (let id = 1; id <= gamesCount; id++) {
-    let success = false;
-
-    for (let attempt = 0; attempt < 500; attempt++) {
-      // Eligible players still needing games
-      const eligible = roster.filter(p => remaining[p] > 0);
-
-      // Must have at least 6 eligible to fill the game
-      if (eligible.length < 6) break;
-
-      // Build a candidate pool biased toward higher remaining quota
-      // (so we don't strand someone at the end)
-      const weighted = [];
-      eligible.forEach(p => {
-        for (let k = 0; k < remaining[p]; k++) weighted.push(p);
+  // One full attempt. Returns games, or null if this attempt hit a dead end.
+  function buildOnce(strict) {
+    // Base target + remainder distribution (same as before)
+    const target = {};
+    if (totalSlots % n === 0) {
+      const exact = totalSlots / n;
+      roster.forEach(p => target[p] = exact);
+    } else {
+      const base = Math.floor(totalSlots / n);
+      const extra = totalSlots % n;
+      const shuffledRoster = shuffle(roster);
+      shuffledRoster.forEach((p, i) => {
+        target[p] = base + (i < extra ? 1 : 0);
       });
+    }
 
-      // pick 6 unique
-      const picked = [];
-      const used = new Set();
+    const remaining = { ...target };
+    const sitStreak = {};
+    roster.forEach(p => sitStreak[p] = 0);
+
+    // Teammate pair counts + opponent pair counts (to reduce repeats)
+    const mateCount = new Map();
+    const oppCount = new Map();
+    const bump = (map, k) => map.set(k, (map.get(k) || 0) + 1);
+
+    const mateScore = (team) => {
+      let s = 0;
+      for (let i = 0; i < team.length; i++)
+        for (let j = i + 1; j < team.length; j++)
+          s += (mateCount.get(pairKey(team[i], team[j])) || 0);
+      return s;
+    };
+    const oppScore = (a, b) => {
+      let s = 0;
+      a.forEach(x => b.forEach(y => { s += (oppCount.get(pairKey(x, y)) || 0); }));
+      return s;
+    };
+
+    const games = [];
+
+    for (let id = 1; id <= gamesCount; id++) {
+      const roundsLeft = gamesCount - id + 1; // including this one
+      const eligible = roster.filter(p => remaining[p] > 0);
+      if (eligible.length < 6) return null;
+
+      // Players who MUST play this round:
+      //  - already sat MAX_SIT_STREAK rounds in a row (so no 3rd sit-out)
+      //  - their remaining quota equals the rounds left (no room to skip)
+      const forced = eligible.filter(p =>
+        remaining[p] >= roundsLeft || (strict && sitStreak[p] >= MAX_SIT_STREAK)
+      );
+      if (forced.length > 6) return null;
+
+      // Fill the rest randomly. Players who sat last round get a boost,
+      // and players with more games still owed are a bit more likely too.
+      const picked = forced.slice();
+      const pool = eligible.filter(p => !forced.includes(p));
+      const weightOf = (p) => remaining[p] * (1 + 2 * sitStreak[p]);
+
       while (picked.length < 6) {
-        const p = weighted[Math.floor(Math.random() * weighted.length)];
-        if (!used.has(p)) {
-          used.add(p);
-          picked.push(p);
-        }
+        const p = pickWeighted(pool, weightOf);
+        picked.push(p);
+        pool.splice(pool.indexOf(p), 1);
       }
 
-      // split into teams; try a few splits and take the lowest penalty
-      const splits = [];
+      // Split into teams; try a few random splits, keep the least repetitive
+      let best = null;
       for (let s = 0; s < 25; s++) {
         const m = shuffle(picked);
         const a = m.slice(0, 3);
         const b = m.slice(3, 6);
-        const pen = teamPenalty(a) + teamPenalty(b);
-        splits.push({ a, b, pen });
+        const pen = mateScore(a) + mateScore(b) + 0.5 * oppScore(a, b);
+        if (!best || pen < best.pen) best = { a, b, pen };
       }
-      splits.sort((x, y) => x.pen - y.pen);
-      const best = splits[0];
 
-      // Validate: after using these 6, no one should go negative (they won't)
-      // But we ALSO need to ensure feasibility for remaining games:
-      // simple feasibility check: total remaining slots after this game must fit eligible counts
-      const tempRemaining = { ...remaining };
-      [...best.a, ...best.b].forEach(p => tempRemaining[p]--);
+      // Commit
+      const playing = new Set([...best.a, ...best.b]);
+      roster.forEach(p => {
+        if (playing.has(p)) {
+          remaining[p]--;
+          sitStreak[p] = 0;
+        } else {
+          sitStreak[p]++;
+        }
+      });
 
-      const remainingSlots = Object.values(tempRemaining).reduce((acc, v) => acc + v, 0);
-      const gamesLeft = gamesCount - id;
-      if (remainingSlots !== gamesLeft * 6) continue; // must match exactly
-
-      // Good: commit
-      remaining[best.a[0]]--; remaining[best.a[1]]--; remaining[best.a[2]]--;
-      remaining[best.b[0]]--; remaining[best.b[1]]--; remaining[best.b[2]]--;
-
-      addPairs(best.a);
-      addPairs(best.b);
+      for (const team of [best.a, best.b]) {
+        for (let i = 0; i < 3; i++)
+          for (let j = i + 1; j < 3; j++)
+            bump(mateCount, pairKey(team[i], team[j]));
+      }
+      best.a.forEach(x => best.b.forEach(y => bump(oppCount, pairKey(x, y))));
 
       games.push({ id, a: best.a, b: best.b });
-      success = true;
-      break;
+
+      // Safety: reject any attempt where someone ended up sitting too long
+      if (strict && roster.some(p => sitStreak[p] > MAX_SIT_STREAK)) return null;
     }
 
-    if (!success) {
-      // If we fail (rare), restart entirely with a new random assignment of who gets extra
-      return generateScheduleGuaranteedFair(roster, gamesCount);
-    }
+    return games;
   }
 
-  return games;
+  // Try many times with the sit-out rule; in the (very rare) case nothing
+  // works, fall back to the plain fair-count schedule so it never gets stuck.
+  for (let attempt = 0; attempt < 3000; attempt++) {
+    const g = buildOnce(true);
+    if (g) return g;
+  }
+  for (let attempt = 0; attempt < 3000; attempt++) {
+    const g = buildOnce(false);
+    if (g) return g;
+  }
+  throw new Error("Could not generate a schedule.");
 }
   function getRosterFromSetup() {
     const count = Number(document.getElementById("playerCount").value);
